@@ -1,5 +1,6 @@
 const express = require("express");
 const crypto = require("crypto");
+const https = require("https");
 const nodemailer = require("nodemailer");
 
 const app = express();
@@ -21,15 +22,98 @@ const state = {
   timerHandle: null,
 };
 
+// ---------------------------------------------------------------------------
+// Email sending.
+//
+// Railway blocks / stalls outbound SMTP on some plans, which made sendMail
+// hang for minutes (diagnosed live 2026-12-12: valid code requests hung
+// >70s). So when BREVO_API_KEY is set, mail goes over HTTPS via the Brevo
+// transactional API, which cannot be blocked that way. Without the key we
+// fall back to the original nodemailer SMTP transport. Either way every
+// send has a hard timeout, so a request can never hang: worst case the
+// caller gets a fast 502 (fail-closed) instead of silence.
+// ---------------------------------------------------------------------------
+
+const MAIL_TIMEOUT_MS = 15000;
+const mailMode = process.env.BREVO_API_KEY ? "brevo" : "smtp";
+
 const mailer = nodemailer.createTransport({
   host: process.env.SMTP_HOST,
   port: Number(process.env.SMTP_PORT || 587),
-  secure: false,
+  secure: Number(process.env.SMTP_PORT || 587) === 465,
   auth: {
     user: process.env.SMTP_USER,
     pass: process.env.SMTP_PASS,
   },
+  connectionTimeout: 10000,
+  greetingTimeout: 10000,
+  socketTimeout: MAIL_TIMEOUT_MS,
 });
+
+function sendViaBrevo({ to, subject, text }) {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify({
+      sender: { email: process.env.SMTP_FROM || process.env.SMTP_USER },
+      to: [{ email: to }],
+      subject,
+      textContent: text,
+    });
+    const req = https.request(
+      {
+        hostname: "api.brevo.com",
+        path: "/v3/smtp/email",
+        method: "POST",
+        headers: {
+          "api-key": process.env.BREVO_API_KEY,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+        },
+        timeout: MAIL_TIMEOUT_MS,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          body += chunk;
+        });
+        res.on("end", () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            resolve();
+          } else {
+            reject(
+              new Error(
+                `Brevo API HTTP ${res.statusCode}: ${body.slice(0, 300)}`
+              )
+            );
+          }
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy(
+        new Error(`Brevo API timed out after ${MAIL_TIMEOUT_MS}ms`)
+      );
+    });
+    req.on("error", reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
+// Single entry point for all outgoing mail. Throws on failure/timeout.
+async function sendEmail({ to, subject, text }) {
+  if (mailMode === "brevo") {
+    await sendViaBrevo({ to, subject, text });
+  } else {
+    await mailer.sendMail({
+      from: process.env.SMTP_FROM || process.env.SMTP_USER,
+      to,
+      subject,
+      text,
+    });
+  }
+}
 
 function generate16CharCode() {
   const bytes = crypto.randomBytes(16);
@@ -64,12 +148,22 @@ app.post("/api/unlock/request", (req, res) => {
     state.code = code;
     state.expiresAt = Date.now() + FIFTEEN_MINUTES_MS;
 
-    await mailer.sendMail({
-      from: process.env.SMTP_FROM || process.env.SMTP_USER,
-      to: userEmail,
-      subject: "AegisGuard Temporary Unlock Code (15-Min Window)",
-      text: `Your 16-hour wait has ended.\n\n16-character unlock code: ${code}\nValid for 15 minutes only, after which AegisGuard resets to locked.`,
-    });
+    try {
+      await sendEmail({
+        to: userEmail,
+        subject: "AegisGuard Temporary Unlock Code (15-Min Window)",
+        text: `Your 16-hour wait has ended.\n\n16-character unlock code: ${code}\nValid for 15 minutes only, after which AegisGuard resets to locked.`,
+      });
+      console.log(`unlock code email sent via ${mailMode}`);
+    } catch (err) {
+      // No HTTP response to fail here (this runs 16h after the request),
+      // so log loudly: the user never received the code and protection
+      // simply stays on (fail-closed). Check BREVO_API_KEY / SMTP vars.
+      console.error(
+        `unlock code email FAILED via ${mailMode} - user did not receive a code:`,
+        err
+      );
+    }
   }, SIXTEEN_HOURS_MS);
 
   res.json({
@@ -186,8 +280,7 @@ app.post("/api/email-change/request", async (req, res) => {
   });
 
   try {
-    await mailer.sendMail({
-      from: process.env.SMTP_FROM || process.env.SMTP_USER,
+    await sendEmail({
       to: currentEmail,
       subject: "Hinge Email Change Code",
       text:
@@ -247,6 +340,18 @@ app.post("/api/email-change/verify", (req, res) => {
   res.json({ verified: true });
 });
 
+// Deployment check: confirms the new code is live and which mail path is
+// active, without exposing any secret. Expect {"ok":true,"mailMode":"brevo"}
+// once BREVO_API_KEY is set in Railway.
+app.get("/api/health", (req, res) => {
+  res.json({ ok: true, mailMode });
+});
+
 app.listen(process.env.PORT || 8080, () => {
-  console.log("AegisGuard backend listening on port", process.env.PORT || 8080);
+  console.log(
+    "AegisGuard backend listening on port",
+    process.env.PORT || 8080,
+    "- mail mode:",
+    mailMode
+  );
 });
