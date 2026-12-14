@@ -50,10 +50,18 @@ const mailer = nodemailer.createTransport({
   socketTimeout: MAIL_TIMEOUT_MS,
 });
 
+function parseSender(raw) {
+  // SMTP_FROM may be "Hinge <hingephonelock@gmail.com>" or a bare address.
+  // Brevo's API wants name and email as separate fields.
+  const m = String(raw || "").match(/^\s*(.*?)\s*<\s*([^<>]+)\s*>\s*$/);
+  if (m) return { name: m[1] || undefined, email: m[2] };
+  return { email: String(raw || "").trim() };
+}
+
 function sendViaBrevo({ to, subject, text }) {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify({
-      sender: { email: process.env.SMTP_FROM || process.env.SMTP_USER },
+      sender: parseSender(process.env.SMTP_FROM || process.env.SMTP_USER),
       to: [{ email: to }],
       subject,
       textContent: text,
